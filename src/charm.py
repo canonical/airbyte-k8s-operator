@@ -121,6 +121,8 @@ class AirbyteK8SOperatorCharm(TypedCharmBase[CharmConfig]):
             args: Ignore.
         """
         super().__init__(*args)
+        logging.getLogger("kubernetes.client.rest").setLevel(logging.WARNING)
+        logging.getLogger("botocore").setLevel(logging.WARNING)
         kubernetes.config.load_incluster_config()
         self._k8s_client = kubernetes.client.CoreV1Api()
 
@@ -464,13 +466,20 @@ class AirbyteK8SOperatorCharm(TypedCharmBase[CharmConfig]):
             AB_JWT_SIGNATURE_SECRET once the secret exists and is fully populated,
             or an empty dict until then (runtime services need all three to start).
         """
+        namespace = self.model.name
+        logger.debug("Reading Kubernetes Secret %r in namespace %r", AIRBYTE_AUTH_K8S_SECRET_NAME, namespace)
         try:
-            secret = self._k8s_client.read_namespaced_secret(AIRBYTE_AUTH_K8S_SECRET_NAME, self.model.name)
+            secret = self._k8s_client.read_namespaced_secret(AIRBYTE_AUTH_K8S_SECRET_NAME, namespace)
         except ApiException as err:
             if err.status == 404:
-                logger.info("Secret %r not yet created in namespace %r", AIRBYTE_AUTH_K8S_SECRET_NAME, self.model.name)
+                logger.info("Secret %r not yet created in namespace %r", AIRBYTE_AUTH_K8S_SECRET_NAME, namespace)
             else:
-                logger.error("Error reading secret %r: %s", AIRBYTE_AUTH_K8S_SECRET_NAME, str(err))
+                logger.error(
+                    "Error reading secret %r in namespace %r (HTTP status %s)",
+                    AIRBYTE_AUTH_K8S_SECRET_NAME,
+                    namespace,
+                    err.status,
+                )
             return {}
 
         decoded = {k: base64.b64decode(v).decode("utf-8") for k, v in (secret.data or {}).items()}

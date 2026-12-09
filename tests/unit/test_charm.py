@@ -457,6 +457,28 @@ class TestCharm(TestCase):
         self.assertEqual(env["DATAPLANE_CLIENT_SECRET"], "sample-client-secret")
         self.assertEqual(env["AB_JWT_SIGNATURE_SECRET"], "sample-jwt-signature-secret")
 
+    def test_secret_read_logging_at_debug(self):
+        """Charm diagnostics stay visible without SDK payloads or API error details."""
+        sdk_loggers = [logging.getLogger(name) for name in ("kubernetes.client.rest", "botocore")]
+        for sdk_logger in sdk_loggers:
+            self.addCleanup(sdk_logger.setLevel, sdk_logger.level)
+            sdk_logger.setLevel(logging.NOTSET)
+
+        response = MagicMock(status=403, reason="Forbidden", data="synthetic-error-body")
+        response.getheaders.return_value = {"X-Test": "synthetic-error-header"}
+        self.mock_core_v1_instance.read_namespaced_secret.side_effect = ApiException(http_resp=response)
+        state = make_state(db=True, minio=True)
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            self.ctx.run(self.ctx.on.pebble_ready(get_container(state, "airbyte-server")), state)
+            for name in ("kubernetes.client.rest", "botocore.endpoint"):
+                self.assertFalse(logging.getLogger(name).isEnabledFor(logging.DEBUG), name)
+
+        output = "\n".join(logs.output)
+        self.assertIn("DEBUG:charm:Reading Kubernetes Secret", output)
+        self.assertIn("HTTP status 403", output)
+        self.assertNotIn("synthetic-error-body", output)
+        self.assertNotIn("synthetic-error-header", output)
+
     def test_auth_secret_missing_leaves_runtime_unconfigured(self):
         """Runtime containers wait (unconfigured) until the auth secret exists.
 
