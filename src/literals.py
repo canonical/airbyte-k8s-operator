@@ -113,3 +113,5 @@ MANAGED_CONNECTORS_KEY = "managed-connectors"
 CONNECTOR_REQUESTED_SECRETS = ["username", "password", "tls", "tls-ca"]
 # Sources only read, so their user gets read-only access instead of database ownership.
 CONNECTOR_EXTRA_USER_ROLES = {"source": "charmed_read"}
+
+FLAGS_FILE_PATH = "/flags"
