@@ -4,6 +4,7 @@
 
 """Charm the application."""
 import base64
+import hashlib
 import logging
 
 import kubernetes.client
@@ -30,6 +31,7 @@ from literals import (
     BUCKET_CONFIGS,
     CONNECTOR_BUILDER_SERVER_API_PORT,
     CONTAINER_HEALTH_CHECK_MAP,
+    FLAGS_FILE_PATH,
     INTERNAL_API_PORT,
     LOGS_BUCKET_CONFIG,
     WORKLOAD_API_PORT,
@@ -43,6 +45,7 @@ from relations.postgresql_connectors import PostgresqlConnectors
 from relations.s3 import S3Integrator
 from s3_helpers import S3Client
 from structured_config import CharmConfig, StorageType
+from utils import render_template, use_feature_flags
 
 logger = logging.getLogger(__name__)
 
@@ -496,6 +499,65 @@ class AirbyteK8SOperatorCharm(TypedCharmBase[CharmConfig]):
         healthy = (ops.pebble.ServiceStatus.ACTIVE, ops.pebble.ServiceStatus.INACTIVE)
         return service.current not in healthy
 
+    def _generate_flags_yaml_content(self):
+        """Generate flags.yaml content from opinionated config using Jinja2 template.
+
+        Returns:
+            str or None: The flags.yaml content as a string, or None if no flags are configured.
+        """
+        # Check if any flags are configured
+        if not use_feature_flags(self.config):
+            return None
+
+        # Prepare template context
+        context = {
+            "heartbeat_max_seconds_between_messages": self.config["heartbeat-max-seconds-between-messages"],
+            "heartbeat_fail_sync": self.config["heartbeat-fail-sync"],
+            "destination_timeout_max_seconds": self.config["destination-timeout-max-seconds"],
+            "destination_timeout_fail_sync": self.config["destination-timeout-fail-sync"],
+        }
+
+        # Render template
+        return render_template("flags.jinja", context)
+
+    def _push_flags_to_container(self, container, container_name, flags_yaml_content):
+        """Push generated flags content to container if available.
+
+        Args:
+            container: The container to push flags to.
+            container_name: Name of the container.
+            flags_yaml_content: The flags YAML content to push, or None.
+        """
+        if not flags_yaml_content:
+            return
+
+        try:
+            # Airbyte ConfigFileClient reads a file at FEATURE_FLAG_PATH.
+            # We set FEATURE_FLAG_PATH=/flags
+            # so write the YAML directly to the file path '/flags' (no extension).
+            container.push(FLAGS_FILE_PATH, flags_yaml_content)
+            logger.info("Pushed flags to %s at %s", container_name, FLAGS_FILE_PATH)
+        except Exception as e:
+            logger.error("Failed to push flags file to %s: %s", container_name, e)
+            self.unit.status = BlockedStatus(f"failed to push flags file: {str(e)}")
+
+    def _add_flags_hash_to_env(self, flags_yaml_content, container_name, env):
+        """Add a hash of flags content to env to force replan+restart when flags change.
+
+        Args:
+            flags_yaml_content: The flags YAML content to hash, or None.
+            container_name: Name of the container.
+            env: Environment dictionary to update with flags hash.
+        """
+        if not flags_yaml_content:
+            return
+
+        try:
+            flags_hash = hashlib.sha256(flags_yaml_content.encode("utf-8")).hexdigest()
+            env.update({"FEATURE_FLAG_HASH": flags_hash})
+        except Exception as e:
+            logger.warning("Failed to compute flags hash for %s: %s", container_name, e)
+
     def reconcile(self):  # noqa: C901
         """Reconcile the charm to its desired state.
 
@@ -551,6 +613,8 @@ class AirbyteK8SOperatorCharm(TypedCharmBase[CharmConfig]):
 
         otel_collector_endpoint = self._get_otel_metrics_endpoint()
 
+        flags_yaml_content = self._generate_flags_yaml_content()
+
         for container_name in CONTAINER_HEALTH_CHECK_MAP:
             container = self.unit.get_container(container_name)
             if not container.can_connect():
@@ -574,6 +638,9 @@ class AirbyteK8SOperatorCharm(TypedCharmBase[CharmConfig]):
             )
             env = {k: v for k, v in env.items() if v is not None}
             env.update(auth_env)
+
+            self._push_flags_to_container(container, container_name, flags_yaml_content)
+            self._add_flags_hash_to_env(flags_yaml_content, container_name, env)
 
             pebble_layer = get_pebble_layer(container_name, env)
             container.add_layer(container_name, pebble_layer, combine=True)
